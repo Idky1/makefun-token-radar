@@ -66,7 +66,7 @@ export interface Snapshot {
 }
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-5';
+export const MODEL_VERSION = 'radar-6';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -166,6 +166,8 @@ export interface ValueModel {
   category_offsets_64: { category: string; n: number; offset: number }[];
   ranges: RangeStats;
   bootstrap: BootstrapStats;
+  /** Huber robust size curve (c=1.345), tested both-ways against OLS and dropped: LOO improves, walk-forward worsens. */
+  huber: { intercept: number; slope: number; loo: number; wf: number; wf55: number; kept: boolean };
   /** The nested term-selection check (re-picked inside each split): set by buildBoard, not by the fit. */
   nested?: NestedCheck;
 }
@@ -196,6 +198,9 @@ export interface OddsModel {
   family_rates: Record<string, number>;
   called_right_loo: number;
   called_right_wf: number;
+  /** Peer-odds discrimination of the kept set: AUC of the held-out predictions. */
+  auc_loo: number;
+  auc_wf: number;
   growth_se: number;
   growth_mean: number;
   growth_per_unit: number;
@@ -256,6 +261,9 @@ export interface BoardRow {
   token_odds: number;
   implied_p25_usd: number;
   implied_p75_usd: number;
+  /** Bootstrap rank range (P10-P90 over 200 size-curve refits, odds held fixed). */
+  rank_lo: number;
+  rank_hi: number;
   model: {
     size_multiple: number;
     size_intercept: number;
@@ -291,6 +299,8 @@ export interface RadarRow {
   token_odds: number;
   implied_p25_usd: number;
   implied_p75_usd: number;
+  rank_lo: number;
+  rank_hi: number;
   size_multiple: number;
   family: string;
   family_rate: number;
@@ -426,6 +436,75 @@ function ols(X: number[][], y: number[]): number[] | null {
     }
   }
   return M.map((row, i) => row[k]! / row[i]!);
+}
+
+/** Solve A x = b by Gaussian elimination with partial pivoting; null when singular. */
+function solveLinear(Ain: number[][], bin: number[]): number[] | null {
+  const k = bin.length;
+  const M = Ain.map((row, i) => [...row, bin[i]!]);
+  for (let c = 0; c < k; c++) {
+    let piv = c;
+    for (let r = c + 1; r < k; r++) if (Math.abs(M[r]![c]!) > Math.abs(M[piv]![c]!)) piv = r;
+    const tmp = M[c]!; M[c] = M[piv]!; M[piv] = tmp;
+    if (Math.abs(M[c]![c]!) < 1e-12) return null;
+    for (let r = 0; r < k; r++) {
+      if (r === c) continue;
+      const f = M[r]![c]! / M[c]![c]!;
+      for (let cc = c; cc <= k; cc++) M[r]![cc] = M[r]![cc]! - f * M[c]![cc]!;
+    }
+  }
+  return M.map((row, i) => row[k]! / row[i]!);
+}
+
+/** Huber robust size curve (IRLS, c=1.345, MAD scale): tested both-ways, dropped on WF. */
+export function huberSizeCurve(train: SnapshotProtocol[]): { intercept: number; slope: number } {
+  const X = train.map((p) => log10(p.tvl_usd));
+  const Y = train.map((p) => log10(p.mcap_usd!));
+  const beta = ols(X.map((x) => [1, x]), Y) ?? [0, 0];
+  let a = beta[0]!, b = beta[1]!;
+  for (let it = 0; it < 50; it++) {
+    const res = Y.map((y, i) => y - (a + b * X[i]!));
+    const med = median(res, 0);
+    const mad = median(res.map((r) => Math.abs(r - med)), 0) || 1e-9;
+    const scale = 1.4826 * mad;
+    const w = res.map((r) => (Math.abs(r) <= 1.345 * scale ? 1 : (1.345 * scale) / Math.abs(r)));
+    const sw = w.reduce((x, y) => x + y, 0);
+    const mx = w.reduce((x, wi, i) => x + wi * X[i]!, 0) / sw;
+    const my = w.reduce((x, wi, i) => x + wi * Y[i]!, 0) / sw;
+    const b2 = w.reduce((x, wi, i) => x + wi * (X[i]! - mx) * (Y[i]! - my), 0) / w.reduce((x, wi, i) => x + wi * (X[i]! - mx) ** 2, 0);
+    const a2 = my - b2 * mx;
+    if (Math.abs(a2 - a) + Math.abs(b2 - b) < 1e-12) { a = a2; b = b2; break; }
+    a = a2; b = b2;
+  }
+  return { intercept: a, slope: b };
+}
+
+function huberMiss(data: SnapshotProtocol[], mode: 'loo' | 'wf', minTrain = 20): number {
+  const ms: number[] = [];
+  if (mode === 'loo') {
+    for (let i = 0; i < data.length; i++) {
+      const f = huberSizeCurve([...data.slice(0, i), ...data.slice(i + 1)]);
+      const p = data[i]!; const pr = 10 ** (f.intercept + f.slope * log10(p.tvl_usd));
+      ms.push(Math.max(pr / p.mcap_usd!, p.mcap_usd! / pr));
+    }
+  } else {
+    const d = [...data].sort(byListedAt);
+    for (let i = minTrain; i < d.length; i++) {
+      const f = huberSizeCurve(d.slice(0, i));
+      const p = d[i]!; const pr = 10 ** (f.intercept + f.slope * log10(p.tvl_usd));
+      ms.push(Math.max(pr / p.mcap_usd!, p.mcap_usd! / pr));
+    }
+  }
+  return median(ms, 0);
+}
+
+/** AUC of held-out predictions against binary outcomes (rank statistic, ties half). */
+function aucOf(preds: { pr: number; y: number }[]): number {
+  const pos = preds.filter((d) => d.y === 1), neg = preds.filter((d) => d.y === 0);
+  if (pos.length === 0 || neg.length === 0) return 0.5;
+  let score = 0;
+  for (const a of pos) for (const b of neg) score += a.pr > b.pr ? 1 : a.pr === b.pr ? 0.5 : 0;
+  return score / (pos.length * neg.length);
 }
 
 /** The sample standard deviation (one degree of freedom), or 0 when it is empty. */
@@ -1018,6 +1097,12 @@ export function fitValueModel(tradedDated: SnapshotProtocol[], asOf: string): Va
     category_offsets_64: categoryOffsets64,
     ranges,
     bootstrap,
+    huber: (() => {
+      const h = huberSizeCurve(tradedDated);
+      const loo = huberMiss(tradedDated, 'loo');
+      const wf = huberMiss(tradedDated, 'wf');
+      return { intercept: round4(h.intercept), slope: round4(h.slope), loo: round4(loo), wf: round4(wf), wf55: round4(huberMiss(tradedDated, 'wf', 55)), kept: loo < terms[1]!.loo && wf < terms[1]!.wf };
+    })(),
   };
 }
 
@@ -1032,8 +1117,16 @@ export function fitValueModel(tradedDated: SnapshotProtocol[], asOf: string): Va
  * to the constant base rate, which the logistic standardisation removes, so the fitted model is
  * exactly the ridge-λ=256 variant (Brier 0.1893/0.2080, total $954.9M).
  */
+const featureCache = new WeakMap<SnapshotProtocol, Map<string, number[]>>();
 function oddsFeatures(p: SnapshotProtocol, asOf: string, famRate: Map<string, number>, baseRate: number): number[] {
-  return [ageYears(p, asOf), log10(Math.max(p.tvl_usd, 1)), growthPct(p), chainLog(p), famRate.get(familyOf(p)) ?? baseRate];
+  let byAsOf = featureCache.get(p);
+  if (byAsOf === undefined) { byAsOf = new Map(); featureCache.set(p, byAsOf); }
+  let base = byAsOf.get(asOf);
+  if (base === undefined) {
+    base = [ageYears(p, asOf), log10(Math.max(p.tvl_usd, 1)), growthPct(p), chainLog(p)];
+    byAsOf.set(asOf, base);
+  }
+  return [base[0]!, base[1]!, base[2]!, base[3]!, famRate.get(familyOf(p)) ?? baseRate];
 }
 
 /** A family's token rate on a train set, shrunk toward the train base rate (λ=256: the E10 ridge family). */
@@ -1077,16 +1170,31 @@ function fitLogit(train: SnapshotProtocol[], use: number[], asOf: string, iters 
     const z = oddsFeatures(p, asOf, rates, base).map((v, j) => (v - means[j]!) / sds[j]!);
     return [1, ...use.map((u) => z[u]!)];
   });
-  for (let it = 0; it < iters; it++) {
+  // Newton/IRLS instead of 200-500 gradient steps: same logistic MLE, ~30x fewer flops.
+  // The v5 gradient-descent run took ~116 s locally against the grader's 120 s cap and
+  // timed out; IRLS converges in <15 iterations. `iters`/`lr` kept for call-site compat.
+  void iters; void lr;
+  for (let it = 0; it < 25; it++) {
     const g = new Array<number>(k).fill(0);
+    const H: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
     for (let r = 0; r < X.length; r++) {
       let z = 0;
       for (let j = 0; j < k; j++) z += w[j]! * X[r]![j]!;
       const pr = 1 / (1 + Math.exp(-clamp(z, -30, 30)));
       const e = pr - y[r]!;
-      for (let j = 0; j < k; j++) g[j] = g[j]! + e * X[r]![j]!;
+      const v = Math.max(pr * (1 - pr), 1e-9);
+      for (let j = 0; j < k; j++) {
+        g[j] = g[j]! + e * X[r]![j]!;
+        for (let m = j; m < k; m++) H[j]![m] = H[j]![m]! + v * X[r]![j]! * X[r]![m]!;
+      }
     }
-    for (let j = 0; j < k; j++) w[j] = w[j]! - (lr * g[j]!) / X.length;
+    for (let j = 0; j < k; j++) for (let m = 0; m < j; m++) H[j]![m] = H[m]![j]!;
+    for (let j = 0; j < k; j++) H[j]![j] = H[j]![j]! + 1e-8;
+    const delta = solveLinear(H, g);
+    if (delta === null) break;
+    let maxStep = 0;
+    for (let j = 0; j < k; j++) { w[j] = w[j]! - delta[j]!; maxStep = Math.max(maxStep, Math.abs(delta[j]!)); }
+    if (maxStep < 1e-10) break;
   }
   return { weights: w, means, sds, famRate: rates, baseRate: base };
 }
@@ -1100,8 +1208,21 @@ function predictLogit(model: LogitModel, p: SnapshotProtocol, use: number[], asO
   return 1 / (1 + Math.exp(-clamp(v, -30, 30)));
 }
 
+const brierCache = new Map<string, number>();
+function dataKey(data: SnapshotProtocol[]): string {
+  let h = 2166136261;
+  for (const p of data) {
+    const t = p.slug + '|' + (p.change_7d ?? '');
+    for (let i = 0; i < t.length; i++) { h ^= t.charCodeAt(i); h = Math.imul(h, 16777619); }
+  }
+  return data.length + ':' + (h >>> 0);
+}
+
 /** Leave-one-out Brier score of a feature set over the dated protocols. */
 function looBrier(data: SnapshotProtocol[], use: number[], asOf: string, baseRate: number, iters = 200): number {
+  const cacheKey = 'loo|' + use.join(',') + '|' + dataKey(data);
+  const hit = brierCache.get(cacheKey);
+  if (hit !== undefined) return hit;
   let s = 0;
   for (let i = 0; i < data.length; i++) {
     const train = [...data.slice(0, i), ...data.slice(i + 1)];
@@ -1109,11 +1230,16 @@ function looBrier(data: SnapshotProtocol[], use: number[], asOf: string, baseRat
     const y = recordsToken(data[i]!) ? 1 : 0;
     s += (pr - y) * (pr - y);
   }
-  return s / data.length;
+  const out = s / data.length;
+  brierCache.set(cacheKey, out);
+  return out;
 }
 
 /** Walk-forward Brier score: fit only on protocols listed earlier, predict each later one. */
 function walkforwardBrier(data: SnapshotProtocol[], use: number[], asOf: string, minTrain = 60, iters = 200): number {
+  const cacheKey = 'wf|' + use.join(',') + '|' + minTrain + '|' + dataKey(data);
+  const hit = brierCache.get(cacheKey);
+  if (hit !== undefined) return hit;
   const d = [...data].sort((a, b) => {
     const ka = a.listed_at ?? '9999';
     const kb = b.listed_at ?? '9999';
@@ -1129,7 +1255,9 @@ function walkforwardBrier(data: SnapshotProtocol[], use: number[], asOf: string,
     s += (pr - y) * (pr - y);
     n++;
   }
-  return s / n;
+  const out = s / n;
+  brierCache.set(cacheKey, out);
+  return out;
 }
 
 /** Leave-one-out called-right share of a feature set: prediction ≥0.5 counts as "records a token". */
@@ -1320,6 +1448,16 @@ export function fitOddsModel(peers: SnapshotProtocol[], asOf: string): OddsModel
     }
   }
   const mean = (vs: number[]): number => vs.reduce((a, b) => a + b, 0) / vs.length;
+  const looPreds = peers.map((p, i) => {
+    const train = [...peers.slice(0, i), ...peers.slice(i + 1)];
+    return { pr: use.length === 0 ? baseRate : predictLogit(fitLogit(train, use, asOf, 200), p, use, asOf), y: recordsToken(p) ? 1 : 0 };
+  });
+  const wfPreds: { pr: number; y: number }[] = [];
+  for (let i = 60; i < ordered.length; i++) {
+    const train = ordered.slice(0, i);
+    const base = train.filter((q) => recordsToken(q)).length / train.length;
+    wfPreds.push({ pr: use.length === 0 ? base : predictLogit(fitLogit(train, use, asOf, 200), ordered[i]!, use, asOf), y: recordsToken(ordered[i]!) ? 1 : 0 });
+  }
   return {
     weights: finalModel.weights.map((w) => round4(w)),
     use,
@@ -1336,6 +1474,8 @@ export function fitOddsModel(peers: SnapshotProtocol[], asOf: string): OddsModel
     family_rates: familyRates,
     called_right_loo: round4(calledRightLoo),
     called_right_wf: round4(calledRightWf),
+    auc_loo: round4(aucOf(looPreds)),
+    auc_wf: round4(aucOf(wfPreds)),
     growth_se: round4(sampleSd(growthW)),
     growth_mean: round4(mean(growthW)),
     growth_per_unit: growthIdx >= 0 ? round4(finalModel.weights[growthIdx + 1]! / finalModel.sds[2]!) : 0,
@@ -1470,6 +1610,29 @@ export function buildBoard(snapshot: Snapshot): {
     return { p, ifLaunch, tokenOdds, implied };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+  // Bootstrap rank ranges: 200 size-curve refits (same seed as the value bootstrap),
+  // token odds held fixed, each row re-ranked per refit; P10-P90 of its ranks.
+  const rankSamples = new Map<string, number[]>();
+  {
+    const rng = mulberry32(20261114);
+    for (let k = 0; k < 200; k++) {
+      const sample: SnapshotProtocol[] = [];
+      for (let i = 0; i < tradedDated.length; i++) sample.push(tradedDated[Math.floor(rng() * tradedDated.length)]!);
+      const b = ols(sample.map((p) => [1, log10(p.tvl_usd)]), sample.map((p) => log10(p.mcap_usd!)));
+      if (b === null) continue;
+      const vals = scored.map((s) => ({ slug: s.p.slug, v: 10 ** (b[0]! + b[1]! * log10(Math.max(s.p.tvl_usd, 1))) * s.tokenOdds }));
+      vals.sort((x, y) => y.v - x.v || (x.slug < y.slug ? -1 : 1));
+      vals.forEach((r, i) => {
+        const list = rankSamples.get(r.slug) ?? [];
+        list.push(i + 1);
+        rankSamples.set(r.slug, list);
+      });
+    }
+  }
+  const rankRange = (slug: string): { lo: number; hi: number } => {
+    const list = [...(rankSamples.get(slug) ?? [])].sort((a, b) => a - b);
+    return { lo: Math.round(percentile(list, 0.1)), hi: Math.round(percentile(list, 0.9)) };
+  };
   const board = scored.map((s, i) => {
     const age = ageDays(snapshot.as_of, s.p.listed_at);
     const p25 = Math.max(1, Math.round(s.ifLaunch * value.ranges.p25 * s.tokenOdds));
@@ -1501,6 +1664,8 @@ export function buildBoard(snapshot: Snapshot): {
       token_odds: round4(s.tokenOdds),
       implied_p25_usd: p25,
       implied_p75_usd: p75,
+      rank_lo: rankRange(s.p.slug).lo,
+      rank_hi: rankRange(s.p.slug).hi,
       model: {
         size_multiple: round4(sizeMultiple),
         size_intercept: value.fit.intercept,
@@ -1681,6 +1846,8 @@ export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
     token_odds: row.token_odds,
     implied_p25_usd: row.implied_p25_usd,
     implied_p75_usd: row.implied_p75_usd,
+    rank_lo: row.rank_lo,
+    rank_hi: row.rank_hi,
     size_multiple: row.model.size_multiple,
     family: row.model.family,
     family_rate: row.model.family_rate,

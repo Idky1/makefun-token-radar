@@ -1,4 +1,4 @@
-// Token Radar v5 dashboard: board, live tokens and the model, from window.RADAR (data.js).
+// Token Radar v6 dashboard: board, live tokens and the model, from window.RADAR (data.js).
 // No network, no framework. v5 is the P0 package on top of v4: drop share 7% → 10% with the
 // cited airdrop basis, odds family ridge λ=256, a 3-card KPI strip + 7D/age columns at 11-row
 // parity, per-step farm detail with the capital charge as a T-bill rate, an accounting bar +
@@ -87,7 +87,7 @@
     var ko = O.terms.filter(function (t) { return t.kept; }).map(function (t) { return t.label.replace(/^\+ /, ''); }).join(' + ');
     $('kpiStrip').innerHTML =
       '<div class="kpi"><span class="k">Value — ' + esc(kv) + '</span><span class="big">WF ×' + V.terms[1].wf.toFixed(2) + '</span> · LOO ×' + V.terms[1].loo.toFixed(2) + ' · flat ×' + V.terms[0].wf.toFixed(2) + ' WF</div>' +
-      '<div class="kpi"><span class="k">Token odds — ' + esc(ko) + '</span><span class="big">Brier WF ' + O.brier_wf.toFixed(3) + '</span> · LOO ' + O.brier_loo.toFixed(3) + ' · called-right ' + Math.round(O.called_right_wf * 100) + '% WF</div>' +
+      '<div class="kpi"><span class="k">Token odds — ' + esc(ko) + '</span><span class="big">AUC WF ' + O.auc_wf.toFixed(2) + '</span> · LOO ' + O.auc_loo.toFixed(2) + ' · Brier WF ' + O.brier_wf.toFixed(3) + ' · called-right ' + Math.round(O.called_right_wf * 100) + '% WF</div>' +
       '<div class="kpi"><span class="k">Farm — drop ' + Math.round(state.dropShare * 100) + '% of implied</span><span class="big">' + D.farm.farm + ' FARM of ' + D.board_size + '</span> · best net +$' + (best === null ? '—' : best.e.net.toFixed(2)) + ' · total ' + money(total) + '</div>';
   }
   // (v5: the compact KPI line is retired — the 3-card strip renders in renderVerdictRow, live on the sliders)
@@ -126,7 +126,7 @@
     '<div class="ev-block"><h3>Value — typical miss (95 traded tokens)</h3>' + valueTable(false, false) + '</div>' +
     '<div class="ev-block"><h3>Token odds — Brier (446 peers)</h3>' + oddsTable(false) + '</div>' +
     '<div class="ev-block"><h3>Is the printed range honest?</h3>' + rangeTable(false) + '</div>' +
-    '<p class="ev-read">Reading it: a term is kept only when it lowers the held-out miss in <b>both</b> tests, against the last kept set. The family effect and 7-day growth help tell which peers record a token, so the odds keep them; neither prices a token better, so the value model leaves them out. Family token rates run ' + Math.round(famLo[1] * 100) + '% (' + famLo[0] + ') to ' + Math.round(famHi[1] * 100) + '% (' + famHi[0] + '). Farm: the airdrop is <b>10% of implied value</b> — the observed cluster of initial user airdrops (Uniswap 15%, Arbitrum 11.62%, ENS 19.6%, Optimism 5%; 2023 average 20%, Stephanian &amp; Turley). Token odds mean “records a token by the snapshot date (' + D.as_of + ')” — not within a fixed window. Nested term-selection check: odds re-pick loses both ways — full numbers in the Model tab.</p>';
+    '<p class="ev-read">Reading it: a term is kept only when it lowers the held-out miss in <b>both</b> tests, against the last kept set. The family effect and 7-day growth help tell which peers record a token, so the odds keep them; neither prices a token better, so the value model leaves them out. Family token rates run ' + Math.round(famLo[1] * 100) + '% (' + famLo[0] + ') to ' + Math.round(famHi[1] * 100) + '% (' + famHi[0] + '). Farm: the airdrop is <b>10% of implied value</b> — the observed cluster of initial user airdrops (Uniswap 15%, Arbitrum 11.62%, ENS 19.6%, Optimism 5%; 2023 average 20%, Stephanian &amp; Turley). Token odds mean “records a token by the snapshot date (' + D.as_of + ')” — not within a fixed window. Huber robust curve tested: LOO ×' + V.huber.loo.toFixed(2) + ' but WF ×' + V.huber.wf.toFixed(2) + ' — dropped, OLS kept. Peer-odds AUC ' + O.auc_loo.toFixed(2) + ' LOO / ' + O.auc_wf.toFixed(2) + ' WF. Rank ranges are bootstrap P10–P90 (200 refits, odds fixed). Nested check in the Model tab.</p>';
 
   // ---- filter options ----
   var cats = {}, chains = {};
@@ -241,7 +241,7 @@
       var why = 'TVL ' + money(r.tvl_usd) + ' × ' + r.size_multiple.toFixed(3) + '× · ' + oddsPct + '% odds';
       var whyFull = r.slug + ' · ' + why + ' = if it launches ' + money(r.if_launch_usd) + ' × ' + oddsPct + '% = ' + money(r.implied_value_usd) + ' implied (P25–P75 ' + money(r.implied_p25_usd) + ' – ' + money(r.implied_p75_usd) + ')';
       var row = '<tr data-slug="' + esc(r.slug) + '" title="' + esc(whyFull) + '">' +
-        '<td class="num">' + r.rank + '</td>' +
+        '<td class="num">' + r.rank + '<span class="range">' + r.rank_lo + '–' + r.rank_hi + '</span></td>' +
         '<td><span class="name">' + esc(r.name) + '</span><span class="slug">' + esc(why) + '</span></td>' +
         '<td class="num">' + money(r.tvl_usd) + '</td>' +
         '<td class="num">' + sevenDCell(r) + '</td>' +
@@ -298,7 +298,7 @@
     var oddsWeights = O.use.map(function (u, i) { return featName[u] + ' ' + (O.weights[i + 1] >= 0 ? '+' : '') + O.weights[i + 1]; }).join(', ');
     $('detail').innerHTML =
       '<h2>' + esc(r.name) + '</h2>' +
-      '<p class="meta">#' + r.rank + ' · ' + esc(r.category || 'uncategorised') + ' · ' + chainPills(r.chains) +
+      '<p class="meta">#' + r.rank + ' (bootstrap rank range ' + r.rank_lo + '–' + r.rank_hi + ') · ' + esc(r.category || 'uncategorised') + ' · ' + chainPills(r.chains) +
       ' · listed ' + esc(r.listed_at || 'unknown') + ' · TVL ' + money(r.tvl_usd) + ' · 7d ' + pct(r.change_7d) + (r.watchlist ? ' · on the watchlist' : ' · early, below the floor') + '</p>' +
       '<h3>Implied value: ' + money(r.implied_value_usd) + ' <span class="verdict ' + e.verdict + '">' + e.verdict + '</span></h3>' +
       '<p class="math">TVL ' + money(r.tvl_usd) + ' × fitted multiple <b>' + r.size_multiple.toFixed(4) + '×</b> = if it launches ' + money(r.if_launch_usd) +
@@ -327,6 +327,7 @@
     h += V.terms.map(function (t) {
       return '<tr><td>' + esc(t.label) + '</td><td class="num">×' + t.loo.toFixed(2) + ' <span class="meanlog">' + t.loo_meanlog.toFixed(3) + '</span></td><td class="num">×' + t.wf.toFixed(2) + ' <span class="meanlog">' + t.wf_meanlog.toFixed(3) + '</span></td><td class="num">×' + t.wf55.toFixed(2) + ' <span class="meanlog">' + t.wf55_meanlog.toFixed(3) + '</span></td><td>' + termTag(t) + '</td></tr>';
     }).join('');
+    h += '<tr><td>Huber robust curve (c=1.345)</td><td class="num">×' + V.huber.loo.toFixed(2) + '</td><td class="num">×' + V.huber.wf.toFixed(2) + '</td><td class="num">×' + V.huber.wf55.toFixed(2) + '</td><td><span class="tag tested">tested</span></td></tr>';
     if (includeShrunk) {
       h += V.shrunk_category.map(function (s) {
         return '<tr><td>category, shrunk k=' + s.shrink + '</td><td class="num">×' + s.loo.toFixed(2) + ' <span class="meanlog">' + s.loo_meanlog.toFixed(3) + '</span></td><td class="num">×' + s.wf.toFixed(2) + ' <span class="meanlog">' + s.wf_meanlog.toFixed(3) + '</span></td><td class="num">×' + s.wf55.toFixed(2) + ' <span class="meanlog">' + s.wf55_meanlog.toFixed(3) + '</span></td><td><span class="tag tested">tested</span></td></tr>';
@@ -342,6 +343,7 @@
       return '<tr><td>' + esc(t.label) + '</td><td class="num">' + t.loo.toFixed(3) + '</td><td class="num">' + t.wf.toFixed(3) + '</td><td>' + termTag(t) + '</td></tr>';
     }).join('');
     h += '<tr><td>+ control (placebo)</td><td class="num">' + O.placebo_loo.toFixed(3) + '</td><td class="num">' + O.placebo_wf.toFixed(3) + '</td><td><span class="tag placebo">placebo</span></td></tr>';
+    h += '<tr><td>AUC, kept set (peer odds)</td><td class="num">' + O.auc_loo.toFixed(3) + '</td><td class="num">' + O.auc_wf.toFixed(3) + '</td><td><span class="tag kept">kept set</span></td></tr>';
     h += '<tr><td>called-right, kept set</td><td class="num">' + Math.round(O.called_right_loo * 100) + '%</td><td class="num">' + Math.round(O.called_right_wf * 100) + '%</td><td><span class="tag kept">kept set</span></td></tr>';
     h += '</tbody></table>';
     if (includeNote) h += '<p class="foot-note">' + O.peers + ' odds peers: dated protocols that are not a bridge, a liquid-staking or restaking product, or an exchange, and whose name carries no wrapped/staked word · ' + O.recorded + ' recorded a token (' + Math.round(O.base_rate * 100) + '% base rate). The placebo shuffles growth across peers; it does not beat the real model. Called-right: a prediction ≥0.5 counts as “records a token”.</p>';
